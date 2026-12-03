@@ -1,17 +1,19 @@
 
 #include <stdio.h>
+#include <stdlib.h>
 #include "udp.h"
 
-#define CLIENT_PORT 10000
+#define CLIENT_PORT 0
 
 // client code
 int main(int argc, char *argv[])
 {
+    int port = argc > 1 ? atoi(argv[1]) : CLIENT_PORT;
     // This function opens a UDP socket,
     // binding it to all IP interfaces of this machine,
     // and port number CLIENT_PORT.
     // (See details of the function in udp.h)
-    int sd = udp_socket_open(CLIENT_PORT);
+    int sd = udp_socket_open(port);
 
     // Variable to store the server's IP address and port
     // (i.e. the server we are trying to contact).
@@ -32,7 +34,7 @@ int main(int argc, char *argv[])
     char client_request[BUFFER_SIZE], server_response[BUFFER_SIZE];
 
     // Demo code (remove later)
-    strcpy(client_request, "Dummy Request");
+    snprintf(client_request, BUFFER_SIZE, "Dummy Request from port: %d", port);
 
     // This function writes to the server (sends request)
     // through the socket at sd.
@@ -46,7 +48,7 @@ int main(int argc, char *argv[])
         // In our case, responder_addr will simply be
         // the same as server_addr.
         // (See details of the function in udp.h)
-        int rc = udp_socket_read(sd, &responder_addr, server_response, BUFFER_SIZE);
+        rc = udp_socket_read(sd, &responder_addr, server_response, BUFFER_SIZE);
 
         // Demo code (remove later)
         printf("server_response: %s", server_response);

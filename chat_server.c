@@ -34,9 +34,15 @@ int main(int argc, char *argv[])
         // Successfully received an incoming request
         if (rc > 0)
         {
-            // Demo code (remove later)
-            strcpy(server_response, "Hi, the server has received: ");
-            strcat(server_response, client_request);
+            if (rc < BUFFER_SIZE) client_request[rc] = '\0';
+            // demo code
+            int client_port = ntohs(client_address.sin_port);
+            printf("Client port: %d\n", client_port);
+
+            char ip_str[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &(client_address.sin_addr), ip_str, INET_ADDRSTRLEN);
+
+            snprintf(server_response, BUFFER_SIZE, "Hi, received '%s' from IP %s, port %d\n", client_request, ip_str, client_port);
             strcat(server_response, "\n");
 
             // This function writes back to the incoming client,

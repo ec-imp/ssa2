@@ -1,58 +1,75 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include "udp.h"
 
 #define CLIENT_PORT 0
 
-// client code
+struct client_ctx_t
+{
+    int sd;
+    struct sockaddr_in server_addr;
+    struct sockaddr_in responder_addr;
+};
+
+int is_finished(char server_response[BUFFER_SIZE])
+{
+    return (strcmp(server_response, "Disconnected. Bye!") == 0 || strcmp(server_response, "You have been removed from the chat") == 0);
+}
+
+void *sender_thread(void *arg)
+{
+    struct client_ctx_t *ctx = (struct client_ctx_t *)arg;
+    char client_request[BUFFER_SIZE];
+
+    while(1)
+    {
+        printf("Enter message: ");
+        fflush(stdout);
+        if (fgets(client_request, BUFFER_SIZE, stdin) != NULL)
+        {
+            client_request[strcspn(client_request, "\n")] = '\0';
+            int rc = udp_socket_write(ctx->sd, &ctx->server_addr, client_request, strlen(client_request) + 1);
+        }
+    }
+
+    return NULL;
+}
+
+void *listener_thread(void *arg)
+{
+    struct client_ctx_t *ctx = (struct client_ctx_t *)arg;
+    char server_response[BUFFER_SIZE];
+
+    while (1)
+    {
+        int rc = udp_socket_read(ctx->sd, &ctx->responder_addr, server_response, BUFFER_SIZE-1);
+        if (rc <= 0) continue;
+        server_response[rc] = '\0';
+        printf("\n%s\n", server_response);
+        if (is_finished(server_response)) break;
+    }
+
+    return NULL;
+}
+
 int main(int argc, char *argv[])
 {
     int port = argc > 1 ? atoi(argv[1]) : CLIENT_PORT;
-    // This function opens a UDP socket,
-    // binding it to all IP interfaces of this machine,
-    // and port number CLIENT_PORT.
-    // (See details of the function in udp.h)
     int sd = udp_socket_open(port);
-
-    // Variable to store the server's IP address and port
-    // (i.e. the server we are trying to contact).
-    // Generally, it is possible for the responder to be
-    // different from the server requested.
-    // Although, in our case the responder will
-    // always be the same as the server.
-    struct sockaddr_in server_addr, responder_addr;
-
-    // Initializing the server's address.
-    // We are currently running the server on localhost (127.0.0.1).
-    // You can change this to a different IP address
-    // when running the server on a different machine.
-    // (See details of the function in udp.h)
+    struct sockaddr_in server_addr;
     int rc = set_socket_addr(&server_addr, "127.0.0.1", SERVER_PORT);
 
-    // Storage for request and response messages
-    char client_request[BUFFER_SIZE], server_response[BUFFER_SIZE];
+    struct client_ctx_t ctx;
+    ctx.sd = sd;
+    ctx.server_addr = server_addr;
 
-    // Demo code (remove later)
-    snprintf(client_request, BUFFER_SIZE, "Dummy Request from port: %d", port);
+    pthread_t sender_tid, listener_tid;
 
-    // This function writes to the server (sends request)
-    // through the socket at sd.
-    // (See details of the function in udp.h)
-    rc = udp_socket_write(sd, &server_addr, client_request, BUFFER_SIZE);
-
-    if (rc > 0)
-    {
-        // This function reads the response from the server
-        // through the socket at sd.
-        // In our case, responder_addr will simply be
-        // the same as server_addr.
-        // (See details of the function in udp.h)
-        rc = udp_socket_read(sd, &responder_addr, server_response, BUFFER_SIZE);
-
-        // Demo code (remove later)
-        printf("server_response: %s", server_response);
-    }
+    pthread_create(&sender_tid, NULL, sender_thread, &ctx);
+    pthread_create(&listener_tid, NULL, listener_thread, &ctx);
+    pthread_join(listener_tid, NULL);
 
     return 0;
 }

@@ -7,10 +7,11 @@
 #include "udp.h"
 
 #define MAX_MUTED 32
+#define MAX_NAME_LEN 50
 
 struct client_node 
 {
-    char name[50];
+    char name[MAX_NAME_LEN];
     struct sockaddr_in addr;
     struct sockaddr_in muted[MAX_MUTED];
     int muted_count;
@@ -190,7 +191,7 @@ void handle_unmute(const char *target_name, struct request_ctx_t *ctx)
 
 void handle_rename(const char *new_name, struct request_ctx_t *ctx)
 {
-    char old_name[50];
+    char old_name[MAX_NAME_LEN];
     pthread_rwlock_wrlock(&list_lock);
     struct client_node *user = find_by_addr(ctx->client_addr);
     if (user == NULL) 
@@ -210,7 +211,7 @@ void handle_rename(const char *new_name, struct request_ctx_t *ctx)
 
 void handle_disconn(struct request_ctx_t *ctx)
 {
-    char username[50] = " ";
+    char username[MAX_NAME_LEN] = " ";
 
     pthread_rwlock_wrlock(&list_lock);
     struct client_node *curr = client_list, *prev = NULL;

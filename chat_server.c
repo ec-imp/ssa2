@@ -6,10 +6,14 @@
 #include <assert.h>
 #include "udp.h"
 
+#define MAX_MUTED 32
+
 struct client_node 
 {
     char name[50];
     struct sockaddr_in addr;
+    struct sockaddr_in muted[MAX_MUTED];
+    int muted_count;
     struct client_node *next;
 };
 
@@ -28,11 +32,46 @@ int same_client(struct sockaddr_in a, struct sockaddr_in b) // compares the IP a
     return (a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port);
 }
 
+struct client_node *find_by_addr(struct sockaddr_in addr)   // call within the lock
+{
+    struct client_node *sender = client_list; 
+    while (sender != NULL && !same_client(sender->addr, addr))
+    {
+        sender = sender->next;
+    }
+    return sender;
+}
+
+struct client_node *find_by_name(const char *name)  // call within the lock
+{
+    struct client_node *sender = client_list; 
+    while (sender != NULL && strcmp(sender->name, name) != 0)
+    {
+        sender = sender->next;
+    }
+    return sender;
+}
+
+int is_muted(struct client_node *receiver, struct sockaddr_in sender_addr)
+{
+    int muted = 0;
+    for (int i = 0; i < receiver->muted_count; i++)
+    {
+        if (same_client(receiver->muted[i], sender_addr))
+        {
+            muted = 1;
+            return muted;
+        }
+    }
+    return muted;
+}
+
 void handle_conn(char username[50], void *arg)
 {
     struct request_ctx_t *ctx = (struct request_ctx_t *)arg;
     struct client_node *node = malloc(sizeof(struct client_node));
     if (node == NULL) return;
+    node->muted_count = 0;
 
     strncpy(node->name, username, sizeof(node->name) - 1);
     node->name[sizeof(node->name) - 1] = '\0';
@@ -46,19 +85,14 @@ void handle_conn(char username[50], void *arg)
     char reply[BUFFER_SIZE];
     snprintf(reply, BUFFER_SIZE, "Hi %s, you have connected to the chat", username);
     udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
+    printf("%s connected to the chat\n", username);
 }
 
 void handle_say(const char *msg, struct request_ctx_t *ctx)
 {
     pthread_rwlock_rdlock(&list_lock);
-
-    // search for the user
-    struct client_node *temp = client_list; 
-    while (temp != NULL && !same_client(temp->addr, ctx->client_addr))
-    {
-        temp = temp->next;
-    }
-    if (temp == NULL) 
+    struct client_node *sender = find_by_addr(ctx->client_addr);
+    if (sender == NULL) 
     { 
         pthread_rwlock_unlock(&list_lock);
         return;
@@ -66,32 +100,128 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
     
     // format the message
     char sent_message[BUFFER_SIZE];
-    snprintf(sent_message, BUFFER_SIZE, "%s: %s", temp->name, msg);
+    snprintf(sent_message, BUFFER_SIZE, "%s: %s", sender->name, msg);
 
-    // send to everyone on the client list
-    struct client_node *temp2 = client_list;
-    while (temp2 != NULL)
+    // send to everyone on the client list who is not muted
+    struct client_node *target = client_list;
+    while (target != NULL)
     {
-        udp_socket_write(ctx->sd, &temp2->addr, sent_message, strlen(sent_message) + 1);
-        temp2 = temp2->next;
+        if (!is_muted(target, sender->addr))
+        {
+            udp_socket_write(ctx->sd, &target->addr, sent_message, strlen(sent_message) + 1);
+        }
+        target = target->next;
+    }
+    pthread_rwlock_unlock(&list_lock);
+}
+
+void handle_sayto(char *content, struct request_ctx_t *ctx)
+{
+    // split the content to separate the recipient from the message
+    char *sep = strchr(content, ' ');
+    if (sep == NULL) 
+    {
+        return;
+    }
+    *sep = '\0';
+    char *message = sep + 1;
+    while (*message == ' ') 
+    {
+        message++;
     }
 
+    pthread_rwlock_rdlock(&list_lock);
+
+    struct client_node *sender = find_by_addr(ctx->client_addr);
+    struct client_node *target = find_by_name(content);
+    if (sender == NULL || target == NULL) 
+    { 
+        pthread_rwlock_unlock(&list_lock);
+        return;
+    }
+    
+    // format the message
+    char sent_message[BUFFER_SIZE];
+    snprintf(sent_message, BUFFER_SIZE, "%s: %s", sender->name, message);
+    if (!is_muted(target, sender->addr))
+    {
+        udp_socket_write(ctx->sd, &target->addr, sent_message, strlen(sent_message) + 1);
+    }
     pthread_rwlock_unlock(&list_lock);
+}
+
+void handle_mute(const char *target_name, struct request_ctx_t *ctx)
+{
+    pthread_rwlock_wrlock(&list_lock);
+    struct client_node *sender = find_by_addr(ctx->client_addr);
+    struct client_node *target = find_by_name(target_name);
+    if (sender == NULL || target == NULL || is_muted(sender, target->addr) || sender->muted_count >= MAX_MUTED)
+    {
+        pthread_rwlock_unlock(&list_lock);
+        return;
+    }
+    sender->muted[sender->muted_count] = target->addr;
+    sender->muted_count++;
+    pthread_rwlock_unlock(&list_lock);
+}
+
+void handle_unmute(const char *target_name, struct request_ctx_t *ctx)
+{
+    pthread_rwlock_wrlock(&list_lock);
+    struct client_node *sender = find_by_addr(ctx->client_addr);
+    struct client_node *target = find_by_name(target_name);
+    if (sender == NULL || target == NULL || !is_muted(sender, target->addr))
+    {
+        pthread_rwlock_unlock(&list_lock);
+        return;
+    }
+
+    for (int i = 0; i < sender->muted_count; i++)
+    {
+        if (same_client(sender->muted[i], target->addr))
+        {
+            sender->muted[i] = sender->muted[sender->muted_count-1];
+            sender->muted_count--;
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&list_lock);
+}
+
+void handle_rename(const char *new_name, struct request_ctx_t *ctx)
+{
+    char old_name[50];
+    pthread_rwlock_wrlock(&list_lock);
+    struct client_node *user = find_by_addr(ctx->client_addr);
+    if (user == NULL) 
+    { 
+        pthread_rwlock_unlock(&list_lock); return; 
+    }
+    snprintf(old_name, sizeof(old_name), "%s", user->name);
+    strncpy(user->name, new_name, sizeof(user->name) - 1);
+    user->name[sizeof(user->name) - 1] = '\0';
+    pthread_rwlock_unlock(&list_lock);
+    
+    char reply[BUFFER_SIZE];
+    snprintf(reply, BUFFER_SIZE, "You are now known as %s", new_name);
+    udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
+    printf("%s renamed to %s\n", old_name, new_name);
 }
 
 void handle_disconn(struct request_ctx_t *ctx)
 {
+    char username[50] = " ";
+
     pthread_rwlock_wrlock(&list_lock);
     struct client_node *curr = client_list, *prev = NULL;
-
     while (curr != NULL && !same_client(curr->addr, ctx->client_addr))
     {
         prev = curr;
         curr = curr->next;
     }
-
     if (curr != NULL)
     {
+        snprintf(username, sizeof(username), "%s", curr->name);
         if (prev == NULL) client_list = curr->next;
         else prev->next = curr->next;
         free(curr);
@@ -101,6 +231,47 @@ void handle_disconn(struct request_ctx_t *ctx)
     char reply[BUFFER_SIZE];
     snprintf(reply, BUFFER_SIZE, "Disconnected. Bye!");
     udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
+    printf("%s disconnected from the chat\n", username);
+}
+
+void handle_kick(const char *target_name, struct request_ctx_t *ctx)
+{
+    if (ntohs(ctx->client_addr.sin_port) != 6666) return; // check for port 6666
+
+    pthread_rwlock_wrlock(&list_lock);
+    struct client_node *curr = client_list, *prev = NULL;
+
+    while (curr != NULL && !(strcmp(curr->name, target_name) == 0))
+    {
+        prev = curr;
+        curr = curr->next;
+    }
+    if (curr == NULL)
+    {
+        pthread_rwlock_unlock(&list_lock);
+        return;
+    }
+    
+    char kickmsg[BUFFER_SIZE];
+    snprintf(kickmsg, BUFFER_SIZE, "You have been removed from the chat");
+    udp_socket_write(ctx->sd, &curr->addr, kickmsg, strlen(kickmsg) + 1);
+
+    if (prev == NULL) client_list = curr->next;
+    else prev->next = curr->next;
+    free(curr);
+
+    char broadcast[BUFFER_SIZE];
+    snprintf(broadcast, BUFFER_SIZE, "%s has been removed from the chat", target_name);
+
+    struct client_node *temp = client_list;
+    while (temp != NULL)
+    {
+        udp_socket_write(ctx->sd, &temp->addr, broadcast, strlen(broadcast) + 1);
+        temp = temp->next;
+    }
+    pthread_rwlock_unlock(&list_lock);
+
+    printf("%s kicked from the chat\n", target_name);
 }
 
 void *worker_thread(void *arg)
@@ -125,15 +296,33 @@ void *worker_thread(void *arg)
     {
         handle_conn(content, ctx);
     }
-
-    if (strcmp(ctx->request, "disconn") == 0)
+    else if (strcmp(ctx->request, "disconn") == 0)
     {
         handle_disconn(ctx);
     }
-
-    if (strcmp(ctx->request, "say") == 0)
+    else if (strcmp(ctx->request, "kick") == 0)
+    {
+        handle_kick(content, ctx);
+    }
+    else if (strcmp(ctx->request, "say") == 0)
     {
         handle_say(content, ctx);
+    }
+    else if (strcmp(ctx->request, "sayto") == 0)
+    {
+        handle_sayto(content, ctx);
+    }
+    else if (strcmp(ctx->request, "mute") == 0)
+    {
+        handle_mute(content, ctx);
+    }
+    else if (strcmp(ctx->request, "unmute") == 0)
+    {
+        handle_unmute(content, ctx);
+    }
+    else if (strcmp(ctx->request, "rename") == 0)
+    {
+        handle_rename(content, ctx);
     }
     
     free(ctx);

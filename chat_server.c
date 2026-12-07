@@ -8,6 +8,7 @@
 
 #define MAX_MUTED 32
 #define MAX_NAME_LEN 50
+#define HISTORY_SIZE 15
 
 struct client_node 
 {
@@ -27,6 +28,10 @@ struct request_ctx_t
 
 struct client_node *client_list = NULL;
 pthread_rwlock_t list_lock = PTHREAD_RWLOCK_INITIALIZER;
+char history[HISTORY_SIZE][BUFFER_SIZE];
+int history_count = 0;
+int history_head = 0;
+pthread_rwlock_t history_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 int same_client(struct sockaddr_in a, struct sockaddr_in b) // compares the IP and ports of each
 {
@@ -51,6 +56,23 @@ struct client_node *find_by_name(const char *name)  // call within the lock
         sender = sender->next;
     }
     return sender;
+}
+
+void add_to_history(char sent_message[BUFFER_SIZE]) // call within the history wrlock
+{
+    snprintf(history[history_head], BUFFER_SIZE, "%s", sent_message);
+    history_head = (history_head + 1) % HISTORY_SIZE;
+    if (history_count < HISTORY_SIZE) history_count++;
+}
+
+void send_history(struct request_ctx_t *ctx)    // call within history rdlock
+{
+    int start = (history_count < HISTORY_SIZE) ? 0 : history_head;  // points to the oldest message in the buffer
+    for (int i = 0; i < history_count; i++)
+    {
+        int idx = (start + i) % HISTORY_SIZE;
+        udp_socket_write(ctx->sd, &ctx->client_addr, history[idx], strlen(history[idx]) + 1);
+    }
 }
 
 int is_muted(struct client_node *receiver, struct sockaddr_in sender_addr)
@@ -87,6 +109,10 @@ void handle_conn(char username[50], void *arg)
     snprintf(reply, BUFFER_SIZE, "Hi %s, you have connected to the chat", username);
     udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
     printf("%s connected to the chat\n", username);
+
+    pthread_rwlock_rdlock(&history_lock);
+    send_history(ctx);
+    pthread_rwlock_unlock(&history_lock);
 }
 
 void handle_say(const char *msg, struct request_ctx_t *ctx)
@@ -114,6 +140,10 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
         target = target->next;
     }
     pthread_rwlock_unlock(&list_lock);
+
+    pthread_rwlock_wrlock(&history_lock);
+    add_to_history(sent_message);
+    pthread_rwlock_unlock(&history_lock);
 }
 
 void handle_sayto(char *content, struct request_ctx_t *ctx)

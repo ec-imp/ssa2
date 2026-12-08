@@ -4,11 +4,15 @@
 #include <pthread.h>
 #include <string.h>
 #include <assert.h>
+#include <time.h>
 #include "udp.h"
 
 #define MAX_MUTED 32
 #define MAX_NAME_LEN 50
 #define HISTORY_SIZE 15
+#define INACTIVE_THRESHOLD 300
+#define PING_TIMEOUT 10
+#define INITIAL_HEAP_CAPACITY 64
 
 struct client_node 
 {
@@ -26,12 +30,25 @@ struct request_ctx_t
     char request[BUFFER_SIZE];
 };
 
+struct heap_entry
+{
+    time_t last_active;
+    struct sockaddr_in addr;
+    int ping_sent;
+};
+
 struct client_node *client_list = NULL;
 pthread_rwlock_t list_lock = PTHREAD_RWLOCK_INITIALIZER;
+
 char history[HISTORY_SIZE][BUFFER_SIZE];
 int history_count = 0;
 int history_head = 0;
 pthread_rwlock_t history_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+struct heap_entry *activity_heap = NULL;
+int heap_size = 0;
+int heap_capacity = 0;
+pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int same_client(struct sockaddr_in a, struct sockaddr_in b) // compares the IP and ports of each
 {
@@ -58,6 +75,21 @@ struct client_node *find_by_name(const char *name)  // call within the lock
     return sender;
 }
 
+int is_muted(struct client_node *receiver, struct sockaddr_in sender_addr)
+{
+    int muted = 0;
+    for (int i = 0; i < receiver->muted_count; i++)
+    {
+        if (same_client(receiver->muted[i], sender_addr))
+        {
+            muted = 1;
+            return muted;
+        }
+    }
+    return muted;
+}
+
+// helper functions to manage the history buffer
 void add_to_history(char sent_message[BUFFER_SIZE]) // call within the history wrlock
 {
     snprintf(history[history_head], BUFFER_SIZE, "%s", sent_message);
@@ -75,20 +107,123 @@ void send_history(struct request_ctx_t *ctx)    // call within history rdlock
     }
 }
 
-int is_muted(struct client_node *receiver, struct sockaddr_in sender_addr)
+// helper functions to manage the min heap
+int heap_find(struct sockaddr_in addr) // call with heap_lock held
 {
-    int muted = 0;
-    for (int i = 0; i < receiver->muted_count; i++)
-    {
-        if (same_client(receiver->muted[i], sender_addr))
-        {
-            muted = 1;
-            return muted;
-        }
-    }
-    return muted;
+    int i = 0;
+    while (i < heap_size && !same_client(activity_heap[i].addr, addr)) i++;
+    return (i < heap_size) ? i : -1;    // either returns index or -1 if index not found
 }
 
+void heap_swap(int a, int b) // call with heap_lock held
+{
+    struct heap_entry tmp = activity_heap[a];
+    activity_heap[a] = activity_heap[b];
+    activity_heap[b] = tmp;
+}
+
+void sift_up(int i) // call with heap_lock held
+{
+    int child = i;
+    int parent = (child - 1) / 2;
+    while (child > 0 && activity_heap[parent].last_active > activity_heap[child].last_active)
+    {
+        heap_swap(child, parent);
+        child = parent;
+        parent = (child - 1) / 2;
+    }
+}
+
+void sift_down(int i) // call with heap_lock held
+{
+    int smallest = i;
+    int left = 2*i + 1;
+    int right = 2*i + 2;
+    
+    if (left < heap_size && activity_heap[left].last_active < activity_heap[smallest].last_active)
+    {
+        smallest = left;
+    }
+    if (right < heap_size && activity_heap[right].last_active < activity_heap[smallest].last_active)
+    {
+        smallest = right;
+    }
+
+    if (smallest == i) return;
+    heap_swap(i, smallest);
+    sift_down(smallest);
+}
+
+int heap_insert(struct sockaddr_in addr)
+{
+    pthread_mutex_lock(&heap_lock);
+
+    if (heap_size == heap_capacity) 
+    {
+        int new_cap = (heap_capacity == 0) ? INITIAL_HEAP_CAPACITY : heap_capacity * 2;
+        struct heap_entry *tmp = realloc(activity_heap, new_cap * sizeof(*activity_heap));
+        if (tmp == NULL)
+        {
+            pthread_mutex_unlock(&heap_lock);
+            return -1;
+        }
+        activity_heap = tmp;
+        heap_capacity = new_cap;
+    }
+
+    int i = heap_size;
+    activity_heap[i].addr = addr;
+    activity_heap[i].last_active = time(NULL);
+    activity_heap[i].ping_sent = 0;
+    heap_size++;
+    sift_up(i);
+
+    pthread_mutex_unlock(&heap_lock);
+    return 0;
+}
+
+int heap_remove(struct sockaddr_in addr)
+{
+    pthread_mutex_lock(&heap_lock);
+
+    int i = heap_find(addr);
+    if (i < 0) 
+    {
+        pthread_mutex_unlock(&heap_lock); 
+        return -1; 
+    }
+
+    heap_size--;    // if "i" was the last element in the heap it will be removed and nothing needs to be reorganised
+    if (i != heap_size) 
+    {
+        activity_heap[i] = activity_heap[heap_size];
+        sift_down(i);
+        sift_up(i);
+    }
+
+    pthread_mutex_unlock(&heap_lock);
+    return 0;
+}
+
+int heap_update(struct sockaddr_in addr)
+{
+    pthread_mutex_lock(&heap_lock);
+
+    int i = heap_find(addr);
+    if (i < 0) 
+    {
+        pthread_mutex_unlock(&heap_lock); 
+        return -1; 
+    }
+
+    activity_heap[i].last_active = time(NULL);
+    activity_heap[i].ping_sent = 0;
+    sift_down(i);
+    pthread_mutex_unlock(&heap_lock);
+    return 0;
+}
+
+// handler functions
 void handle_conn(char username[50], void *arg)
 {
     struct request_ctx_t *ctx = (struct request_ctx_t *)arg;
@@ -101,9 +236,17 @@ void handle_conn(char username[50], void *arg)
     node->addr = ctx->client_addr;
 
     pthread_rwlock_wrlock(&list_lock);
+    if (find_by_addr(ctx->client_addr) != NULL)   // already connected
+    {
+        pthread_rwlock_unlock(&list_lock);
+        free(node);
+        return;
+    }
     node->next = client_list;
     client_list = node;
     pthread_rwlock_unlock(&list_lock);
+
+    heap_insert(ctx->client_addr);  // add to the heap
 
     char reply[BUFFER_SIZE];
     snprintf(reply, BUFFER_SIZE, "Hi %s, you have connected to the chat", username);
@@ -259,6 +402,8 @@ void handle_disconn(struct request_ctx_t *ctx)
     }
     pthread_rwlock_unlock(&list_lock);
 
+    heap_remove(ctx->client_addr);
+
     char reply[BUFFER_SIZE];
     snprintf(reply, BUFFER_SIZE, "Disconnected. Bye!");
     udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
@@ -268,6 +413,7 @@ void handle_disconn(struct request_ctx_t *ctx)
 void handle_kick(const char *target_name, struct request_ctx_t *ctx)
 {
     if (ntohs(ctx->client_addr.sin_port) != 6666) return; // check for port 6666
+    struct sockaddr_in kicked_addr;
 
     pthread_rwlock_wrlock(&list_lock);
     struct client_node *curr = client_list, *prev = NULL;
@@ -287,6 +433,7 @@ void handle_kick(const char *target_name, struct request_ctx_t *ctx)
     snprintf(kickmsg, BUFFER_SIZE, "You have been removed from the chat");
     udp_socket_write(ctx->sd, &curr->addr, kickmsg, strlen(kickmsg) + 1);
 
+    kicked_addr = curr->addr;
     if (prev == NULL) client_list = curr->next;
     else prev->next = curr->next;
     free(curr);
@@ -301,6 +448,8 @@ void handle_kick(const char *target_name, struct request_ctx_t *ctx)
         temp = temp->next;
     }
     pthread_rwlock_unlock(&list_lock);
+
+    heap_remove(kicked_addr);
 
     printf("%s kicked from the chat\n", target_name);
 }
@@ -356,6 +505,8 @@ void *worker_thread(void *arg)
         handle_rename(content, ctx);
     }
     
+    heap_update(ctx->client_addr);
+
     free(ctx);
     return NULL;
 }

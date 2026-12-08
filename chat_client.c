@@ -47,6 +47,13 @@ void *listener_thread(void *arg)
         int rc = udp_socket_read(ctx->sd, &ctx->responder_addr, server_response, BUFFER_SIZE-1);
         if (rc <= 0) continue;
         server_response[rc] = '\0';
+
+        if (strcmp(server_response, "ping$") == 0)
+        {
+            udp_socket_write(ctx->sd, &ctx->server_addr, "ret-ping$", 10);
+            continue;
+        }
+        
         printf("\n%s\n", server_response);
         if (is_finished(server_response)) break;
     }

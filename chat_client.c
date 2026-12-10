@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <string.h>
 #include "udp.h"
 
 #define CLIENT_PORT 0
@@ -15,7 +16,7 @@ struct client_ctx_t
 
 int is_finished(char server_response[BUFFER_SIZE])
 {
-    return (strcmp(server_response, "Disconnected. Bye!") == 0 || strcmp(server_response, "You have been removed from the chat") == 0);
+    return (strcmp(server_response, MSG_DISCONNECTED) == 0 || strcmp(server_response, MSG_KICKED) == 0 || strcmp(server_response, MSG_INACTIVE) == 0);
 }
 
 void *sender_thread(void *arg)
@@ -27,11 +28,14 @@ void *sender_thread(void *arg)
     {
         printf("Enter message: ");
         fflush(stdout);
-        if (fgets(client_request, BUFFER_SIZE, stdin) != NULL)
+        if (fgets(client_request, BUFFER_SIZE, stdin) == NULL) 
         {
-            client_request[strcspn(client_request, "\n")] = '\0';
-            int rc = udp_socket_write(ctx->sd, &ctx->server_addr, client_request, strlen(client_request) + 1);
+            const char *disconn_msg = "disconn$";
+            udp_socket_write(ctx->sd, &ctx->server_addr, disconn_msg, strlen(disconn_msg) + 1);
+            break;
         }
+        client_request[strcspn(client_request, "\n")] = '\0';
+        udp_socket_write(ctx->sd, &ctx->server_addr, client_request, strlen(client_request) + 1);
     }
 
     return NULL;
@@ -50,7 +54,8 @@ void *listener_thread(void *arg)
 
         if (strcmp(server_response, "ping$") == 0)
         {
-            udp_socket_write(ctx->sd, &ctx->server_addr, "ret-ping$", 10);
+            const char *ping_msg = "ret-ping$";
+            udp_socket_write(ctx->sd, &ctx->server_addr, ping_msg, strlen(ping_msg) + 1);
             continue;
         }
         
@@ -67,6 +72,8 @@ int main(int argc, char *argv[])
     int sd = udp_socket_open(port);
     struct sockaddr_in server_addr;
     int rc = set_socket_addr(&server_addr, "127.0.0.1", SERVER_PORT);
+
+    if (rc < 0) {return 1;} // invalid IP string
 
     struct client_ctx_t ctx;
     ctx.sd = sd;

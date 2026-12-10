@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <string.h>
 #include <assert.h>
 #include <time.h>
@@ -32,10 +33,12 @@ struct request_ctx_t
 
 struct heap_entry
 {
-    time_t last_active;
+    time_t deadline;    // we keep track of when the monitor needs to take action on the entry
     struct sockaddr_in addr;
     int ping_sent;
 };
+
+enum monitor_action { ACTION_NONE, ACTION_PING, ACTION_REMOVE };    // states for the activity monitor
 
 struct client_node *client_list = NULL;
 pthread_rwlock_t list_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -55,7 +58,7 @@ int same_client(struct sockaddr_in a, struct sockaddr_in b) // compares the IP a
     return (a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port);
 }
 
-struct client_node *find_by_addr(struct sockaddr_in addr)   // call within the lock
+struct client_node *find_by_addr(struct sockaddr_in addr)   // call within the rwlock
 {
     struct client_node *sender = client_list; 
     while (sender != NULL && !same_client(sender->addr, addr))
@@ -65,7 +68,7 @@ struct client_node *find_by_addr(struct sockaddr_in addr)   // call within the l
     return sender;
 }
 
-struct client_node *find_by_name(const char *name)  // call within the lock
+struct client_node *find_by_name(const char *name)  // call within the rwlock
 {
     struct client_node *sender = client_list; 
     while (sender != NULL && strcmp(sender->name, name) != 0)
@@ -73,6 +76,23 @@ struct client_node *find_by_name(const char *name)  // call within the lock
         sender = sender->next;
     }
     return sender;
+}
+
+int list_remove_by_addr(struct sockaddr_in addr, char name_out[MAX_NAME_LEN]) // call with list wrlock held; returns 1 if removed
+{
+    struct client_node *curr = client_list, *prev = NULL;
+    while (curr != NULL && !same_client(curr->addr, addr))
+    {
+        prev = curr;
+        curr = curr->next;
+    }
+    if (curr == NULL) {return 0;}
+
+    snprintf(name_out, MAX_NAME_LEN, "%s", curr->name);
+    if (prev == NULL) client_list = curr->next;
+    else prev->next = curr->next;
+    free(curr);
+    return 1;
 }
 
 int is_muted(struct client_node *receiver, struct sockaddr_in sender_addr)
@@ -126,7 +146,7 @@ void sift_up(int i) // call with heap_lock held
 {
     int child = i;
     int parent = (child - 1) / 2;
-    while (child > 0 && activity_heap[parent].last_active > activity_heap[child].last_active)
+    while (child > 0 && activity_heap[parent].deadline > activity_heap[child].deadline)
     {
         heap_swap(child, parent);
         child = parent;
@@ -140,11 +160,11 @@ void sift_down(int i) // call with heap_lock held
     int left = 2*i + 1;
     int right = 2*i + 2;
     
-    if (left < heap_size && activity_heap[left].last_active < activity_heap[smallest].last_active)
+    if (left < heap_size && activity_heap[left].deadline < activity_heap[smallest].deadline)
     {
         smallest = left;
     }
-    if (right < heap_size && activity_heap[right].last_active < activity_heap[smallest].last_active)
+    if (right < heap_size && activity_heap[right].deadline < activity_heap[smallest].deadline)
     {
         smallest = right;
     }
@@ -152,6 +172,17 @@ void sift_down(int i) // call with heap_lock held
     if (smallest == i) return;
     heap_swap(i, smallest);
     sift_down(smallest);
+}
+
+void heap_remove_at(int i) // call with heap_lock held
+{
+    heap_size--;    // if "i" was the last element in the heap it will be removed and nothing needs to be reorganised
+    if (i != heap_size) 
+    {
+        activity_heap[i] = activity_heap[heap_size];
+        sift_down(i);
+        sift_up(i);
+    }
 }
 
 int heap_insert(struct sockaddr_in addr)
@@ -173,7 +204,7 @@ int heap_insert(struct sockaddr_in addr)
 
     int i = heap_size;
     activity_heap[i].addr = addr;
-    activity_heap[i].last_active = time(NULL);
+    activity_heap[i].deadline = time(NULL) + INACTIVE_THRESHOLD;
     activity_heap[i].ping_sent = 0;
     heap_size++;
     sift_up(i);
@@ -193,13 +224,7 @@ int heap_remove(struct sockaddr_in addr)
         return -1; 
     }
 
-    heap_size--;    // if "i" was the last element in the heap it will be removed and nothing needs to be reorganised
-    if (i != heap_size) 
-    {
-        activity_heap[i] = activity_heap[heap_size];
-        sift_down(i);
-        sift_up(i);
-    }
+    heap_remove_at(i);
 
     pthread_mutex_unlock(&heap_lock);
     return 0;
@@ -216,11 +241,50 @@ int heap_update(struct sockaddr_in addr)
         return -1; 
     }
 
-    activity_heap[i].last_active = time(NULL);
+    activity_heap[i].deadline = time(NULL) + INACTIVE_THRESHOLD;
     activity_heap[i].ping_sent = 0;
     sift_down(i);
     pthread_mutex_unlock(&heap_lock);
     return 0;
+}
+
+enum monitor_action heap_check_root(time_t now, struct sockaddr_in *out)
+{
+    pthread_mutex_lock(&heap_lock);
+    if (heap_size == 0)
+    {
+        pthread_mutex_unlock(&heap_lock);
+        return ACTION_NONE;
+    }
+
+    struct heap_entry *root = &activity_heap[0];
+    enum monitor_action action = ACTION_NONE;
+
+    if (root->deadline > now)   // check if not past the deadline
+    { 
+        pthread_mutex_unlock(&heap_lock); 
+        return action; 
+    }
+    
+    // past deadline
+    if (!root->ping_sent)   // send ping and update the heap
+    {
+        root->ping_sent = 1;
+        *out = root->addr;
+        root->deadline = now + PING_TIMEOUT;
+        sift_down(0);
+        action = ACTION_PING;
+    }
+
+    else   // ret-ping not received
+    {
+        *out = root->addr;
+        heap_remove_at(0);
+        action = ACTION_REMOVE;
+    }
+
+    pthread_mutex_unlock(&heap_lock);
+    return action;
 }
 
 // handler functions
@@ -387,25 +451,13 @@ void handle_disconn(struct request_ctx_t *ctx)
     char username[MAX_NAME_LEN] = " ";
 
     pthread_rwlock_wrlock(&list_lock);
-    struct client_node *curr = client_list, *prev = NULL;
-    while (curr != NULL && !same_client(curr->addr, ctx->client_addr))
-    {
-        prev = curr;
-        curr = curr->next;
-    }
-    if (curr != NULL)
-    {
-        snprintf(username, sizeof(username), "%s", curr->name);
-        if (prev == NULL) client_list = curr->next;
-        else prev->next = curr->next;
-        free(curr);
-    }
+    list_remove_by_addr(ctx->client_addr, username);
     pthread_rwlock_unlock(&list_lock);
 
     heap_remove(ctx->client_addr);
 
     char reply[BUFFER_SIZE];
-    snprintf(reply, BUFFER_SIZE, "Disconnected. Bye!");
+    snprintf(reply, BUFFER_SIZE, MSG_DISCONNECTED);
     udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
     printf("%s disconnected from the chat\n", username);
 }
@@ -430,7 +482,7 @@ void handle_kick(const char *target_name, struct request_ctx_t *ctx)
     }
     
     char kickmsg[BUFFER_SIZE];
-    snprintf(kickmsg, BUFFER_SIZE, "You have been removed from the chat");
+    snprintf(kickmsg, BUFFER_SIZE, MSG_KICKED);
     udp_socket_write(ctx->sd, &curr->addr, kickmsg, strlen(kickmsg) + 1);
 
     kicked_addr = curr->addr;
@@ -454,6 +506,31 @@ void handle_kick(const char *target_name, struct request_ctx_t *ctx)
     printf("%s kicked from the chat\n", target_name);
 }
 
+// helper functions for the monitor thread
+void monitor_send_ping(int sd, struct sockaddr_in addr)
+{
+    const char *ping_msg = "ping$";
+    udp_socket_write(sd, &addr, ping_msg, strlen(ping_msg) + 1);
+}
+
+void monitor_remove_client(int sd, struct sockaddr_in addr)
+{
+    char name[MAX_NAME_LEN];
+
+    pthread_rwlock_wrlock(&list_lock);
+    int removed = list_remove_by_addr(addr, name);
+    pthread_rwlock_unlock(&list_lock);
+
+    if (!removed) {return;}
+
+    char kickmsg[BUFFER_SIZE];
+    snprintf(kickmsg, BUFFER_SIZE, MSG_INACTIVE);
+    udp_socket_write(sd, &addr, kickmsg, strlen(kickmsg) + 1);
+
+    printf("%s was removed for inactivity\n", name);
+}
+
+// worker and monitor threads
 void *worker_thread(void *arg)
 {
     struct request_ctx_t *ctx = (struct request_ctx_t *)arg;
@@ -511,11 +588,41 @@ void *worker_thread(void *arg)
     return NULL;
 }
 
+void *monitor_thread(void *arg)
+{
+    int sd = *((int *) arg);
+
+    while (1)
+    {
+        sleep(1);   // repeats every second
+        time_t now = time(NULL);
+        struct sockaddr_in addr;
+        enum monitor_action action;
+
+        while ((action = heap_check_root(now, &addr)) != ACTION_NONE)
+        {
+            if (action == ACTION_PING)  // send ping
+            {
+                monitor_send_ping(sd, addr);
+            }
+            else // heap_check_root removed user from heap already; remove them from client_list
+            {
+                monitor_remove_client(sd, addr);
+            }
+        }
+    }
+    return NULL;
+}
+
 int main(int argc, char *argv[])
 {
     int sd = udp_socket_open(SERVER_PORT);
     assert(sd > -1);
     printf("Server is listening on port %d\n", SERVER_PORT);
+
+    pthread_t monitor;
+    pthread_create(&monitor, NULL, monitor_thread, &sd);
+    pthread_detach(monitor);
 
     // Server main loop
     while (1) 

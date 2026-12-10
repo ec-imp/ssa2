@@ -12,6 +12,11 @@
 #define BUFFER_SIZE 1024
 #define SERVER_PORT 12000
 
+// these are used in is_finished in the chat_client to indicate that the client is gone. declared for consistency
+#define MSG_DISCONNECTED  "Disconnected. Bye!"
+#define MSG_KICKED        "You have been removed from the chat"
+#define MSG_INACTIVE      "You have been removed for inactivity"
+
 int set_socket_addr(struct sockaddr_in *addr, const char *ip, int port)
 {
     // This is a helper function that fills
@@ -82,7 +87,7 @@ int udp_socket_read(int sd, struct sockaddr_in *addr, char *buffer, int n)
     return recvfrom(sd, buffer, n, 0, (struct sockaddr *)addr, &len);
 }
 
-int udp_socket_write(int sd, struct sockaddr_in *addr, char *buffer, int n)
+int udp_socket_write(int sd, struct sockaddr_in *addr, const char *buffer, int n)
 {
     // Send the contents of buffer (n bytes) to the given destination
     // address (addr) over UDP (through socket with descriptor sd)

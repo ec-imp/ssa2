@@ -4,7 +4,6 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <string.h>
-#include <assert.h>
 #include <time.h>
 #include "udp.h"
 
@@ -14,6 +13,10 @@
 #define INACTIVE_THRESHOLD 300
 #define PING_TIMEOUT 10
 #define INITIAL_HEAP_CAPACITY 64
+
+// these definitions are used for reconnection with state preservation into a txt file
+#define SAVED_FILE "saved_states.txt"
+#define SAVED_TMP  "saved_states.tmp"
 
 struct client_node 
 {
@@ -131,6 +134,61 @@ struct saved_state *find_saved_by_name(const char *name)  // called with list wr
     return user;
 }
 
+void write_saved_states(void)   // call with list wrlock held
+{
+    FILE *fp = fopen(SAVED_TMP, "w");
+    if (fp == NULL) return;                        // can't persist: in-memory state still works
+
+    for (struct saved_state *s = saved_list; s != NULL; s = s->next)
+    {
+        fprintf(fp, "USER %s\n", s->name);
+        for (int i = 0; i < s->muted_count; i++)
+        {
+            fprintf(fp, "MUTE %s\n", s->muted_names[i]);
+        }
+        fprintf(fp, "END\n");
+    }
+
+    fclose(fp);
+    rename(SAVED_TMP, SAVED_FILE);                     // atomic replace
+}
+
+void load_saved_states(void)   // call once at startup, before any threads
+{
+    FILE *fp = fopen(SAVED_FILE, "r");
+    if (fp == NULL) return;                          // first run: nothing saved yet
+
+    char line[BUFFER_SIZE];
+    struct saved_state *current = NULL;              // the entry we're filling in
+
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+        line[strcspn(line, "\n")] = '\0';            // strip the newline
+
+        if (strncmp(line, "USER ", 5) == 0)
+        {
+            current = malloc(sizeof(*current));
+            if (current == NULL) break;
+            memset(current, 0, sizeof(*current));     // muted_count = 0, old_addr = all zeros
+            snprintf(current->name, MAX_NAME_LEN, "%s", line + 5);
+            current->next = saved_list;
+            saved_list = current;
+        }
+        else if (strncmp(line, "MUTE ", 5) == 0)
+        {
+            if (current == NULL || current->muted_count >= MAX_MUTED) continue;   // malformed or full
+            snprintf(current->muted_names[current->muted_count], MAX_NAME_LEN, "%s", line + 5);
+            current->muted_count++;
+        }
+        else if (strcmp(line, "END") == 0)
+        {
+            current = NULL;                      // block finished
+        }
+    }
+
+    fclose(fp);
+}
+
 void save_client_state(struct client_node *node)   // call with list wrlock held
 {
     struct saved_state *s = find_saved_by_name(node->name);
@@ -163,6 +221,8 @@ void save_client_state(struct client_node *node)   // call with list wrlock held
         snprintf(s->muted_names[s->muted_count], MAX_NAME_LEN, "%s", muted_name);
         s->muted_count++;
     }
+
+    write_saved_states();
 }
 
 void restore_client_state(struct client_node *node) // call with list wrlock held
@@ -194,6 +254,7 @@ void restore_client_state(struct client_node *node) // call with list wrlock hel
     }
 
     saved_unlink(s);
+    write_saved_states();
 }
 
 int list_remove_by_addr(struct sockaddr_in addr, char name_out[MAX_NAME_LEN]) // call with list wrlock held; returns 1 if removed
@@ -746,8 +807,14 @@ int main(int argc, char *argv[])
     (void)argv;
     
     int sd = udp_socket_open(SERVER_PORT);
-    assert(sd > -1);
+    if (sd < 0) 
+    { 
+        perror("udp_socket_open"); 
+        return 1; 
+    }
     printf("Server is listening on port %d\n", SERVER_PORT);
+    
+    load_saved_states();
 
     pthread_t monitor;
     pthread_create(&monitor, NULL, monitor_thread, &sd);

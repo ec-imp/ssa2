@@ -51,6 +51,10 @@ int udp_socket_open(int port)
     // 1. Create a UDP socket and obtain a socket descriptor
     // (sd) to it
     int sd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sd < 0)
+    {
+        return -1;
+    }
 
     // 2. Create an address variable to associate
     // (or bind) with the socket
@@ -66,7 +70,11 @@ int udp_socket_open(int port)
     // created earlier.
     /// Note: binding with 0.0.0.0 means that the socket will accept
     // packets coming in to any interface (ip address) of this machine
-    bind(sd, (struct sockaddr *)&this_addr, sizeof(this_addr));
+    if (bind(sd, (struct sockaddr *)&this_addr, sizeof(this_addr)) < 0)
+    {
+        close(sd);
+        return -1;
+    }
 
     return sd; // return the socket descriptor
 }

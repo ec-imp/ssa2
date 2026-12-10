@@ -37,7 +37,11 @@ void *sender_thread(void *arg)
             break;
         }
         client_request[strcspn(client_request, "\n")] = '\0';
-        udp_socket_write(ctx->sd, &ctx->server_addr, client_request, strlen(client_request) + 1);
+        int rc = udp_socket_write(ctx->sd, &ctx->server_addr, client_request, strlen(client_request) + 1);
+        if (rc < 0)
+        {
+            perror("udp_socket_write");
+        }
     }
 
     return NULL;
@@ -59,6 +63,12 @@ void *listener_thread(void *arg)
         int rc = udp_socket_read(ctx->sd, &ctx->responder_addr, server_response, BUFFER_SIZE-1);
         if (rc <= 0) continue;
         server_response[rc] = '\0';
+
+        if (ctx->responder_addr.sin_addr.s_addr != ctx->server_addr.sin_addr.s_addr
+            || ctx->responder_addr.sin_port != ctx->server_addr.sin_port)
+        {
+            continue;
+        }
 
         if (strcmp(server_response, "ping$") == 0)
         {
@@ -85,6 +95,11 @@ int main(int argc, char *argv[])
 {
     int port = argc > 1 ? atoi(argv[1]) : CLIENT_PORT;
     int sd = udp_socket_open(port);
+    if (sd < 0)
+    {
+        perror("udp_socket_open");
+        return 1;
+    }
     struct sockaddr_in server_addr;
     int rc = set_socket_addr(&server_addr, "127.0.0.1", SERVER_PORT);
 

@@ -14,6 +14,8 @@
 #define INACTIVE_THRESHOLD 300
 #define PING_TIMEOUT 10
 #define INITIAL_HEAP_CAPACITY 64
+#define MAX_ROOMS 32
+#define MAX_ROOM_NAME_CHAR 50
 
 struct client_node 
 {
@@ -21,8 +23,15 @@ struct client_node
     struct sockaddr_in addr;
     struct sockaddr_in muted[MAX_MUTED];
     int muted_count;
+    int room_id;
     struct client_node *next;
 };
+
+struct chat_room { char name[MAX_ROOM_NAME_CHAR]; };
+
+struct chat_room rooms[MAX_ROOMS] = { {"General"}};
+
+int room_count = 1;
 
 struct request_ctx_t 
 {
@@ -76,6 +85,16 @@ struct client_node *find_by_name(const char *name)  // call within the rwlock
         sender = sender->next;
     }
     return sender;
+}
+
+//helper to find chat room by name
+int find_room (char *name){
+    for (int i = 0; i < room_count; i++){
+        if (strcmp(name, rooms[i].name) == 0){
+            return i;
+        }
+    }
+    return -1;
 }
 
 int list_remove_by_addr(struct sockaddr_in addr, char name_out[MAX_NAME_LEN]) // call with list wrlock held; returns 1 if removed
@@ -294,6 +313,7 @@ void handle_conn(char username[50], void *arg)
     struct client_node *node = malloc(sizeof(struct client_node));
     if (node == NULL) return;
     node->muted_count = 0;
+    node->room_id = 0;
 
     strncpy(node->name, username, sizeof(node->name) - 1);
     node->name[sizeof(node->name) - 1] = '\0';
@@ -340,7 +360,7 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
     struct client_node *target = client_list;
     while (target != NULL)
     {
-        if (!is_muted(target, sender->addr))
+        if (sender->room_id == target->room_id && !is_muted(target, sender->addr))
         {
             udp_socket_write(ctx->sd, &target->addr, sent_message, strlen(sent_message) + 1);
         }
@@ -381,10 +401,22 @@ void handle_sayto(char *content, struct request_ctx_t *ctx)
     // format the message
     char sent_message[BUFFER_SIZE];
     snprintf(sent_message, BUFFER_SIZE, "%s: %s", sender->name, message);
-    if (!is_muted(target, sender->addr))
+    if (sender->room_id == target->room_id && !is_muted(target, sender->addr))
     {
         udp_socket_write(ctx->sd, &target->addr, sent_message, strlen(sent_message) + 1);
     }
+    pthread_rwlock_unlock(&list_lock);
+}
+
+void handle_room (struct request_ctx_t *ctx){
+    pthread_rwlock_rdlock(&list_lock);
+    char reply[BUFFER_SIZE];
+
+    for (int i = 0; i < room_count; i++){
+        snprintf(reply, BUFFER_SIZE, "%s", rooms[i].name);
+        udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
+    }
+
     pthread_rwlock_unlock(&list_lock);
 }
 
@@ -506,6 +538,76 @@ void handle_kick(const char *target_name, struct request_ctx_t *ctx)
     printf("%s kicked from the chat\n", target_name);
 }
 
+void handle_create(const char *room_name, struct request_ctx_t *ctx){
+    char reply[BUFFER_SIZE];
+
+    pthread_rwlock_wrlock(&list_lock);
+
+    struct client_node *sender = find_by_addr(ctx->client_addr);
+
+    if (sender == NULL)
+    {
+        pthread_rwlock_unlock(&list_lock);
+        return;
+    }
+
+    if (strlen(room_name) == 0 || strlen(room_name) >= MAX_ROOM_NAME_CHAR){
+        snprintf(reply, BUFFER_SIZE, "Invalid room name");
+    }
+
+    else if (find_room(room_name) != -1){
+        snprintf(reply, BUFFER_SIZE, "Name already exists");
+    }
+
+    else if (room_count >= MAX_ROOMS){
+        snprintf(reply, BUFFER_SIZE, "Max number of rooms reached");
+    }
+    
+    else {
+        snprintf(rooms[room_count].name, MAX_ROOM_NAME_CHAR, "%s", room_name);
+        room_count++;
+        snprintf(reply, BUFFER_SIZE, "Room %s create", room_name);
+    }
+
+    pthread_rwlock_unlock(&list_lock);
+
+    udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
+}
+
+void handle_join(const char *room_name, struct request_ctx_t *ctx)
+{
+    char reply[BUFFER_SIZE];
+
+    pthread_rwlock_wrlock(&list_lock);
+
+    struct client_node *sender = find_by_addr(ctx->client_addr);
+
+    if (sender == NULL){
+        pthread_rwlock_unlock(&list_lock);
+        return;
+    }
+
+    int room_id = find_room(room_name);
+
+    if (room_id == -1){
+        snprintf(reply, BUFFER_SIZE, "Room does not exist");
+    }
+    else {
+        sender->room_id = room_id;
+
+        snprintf(reply, BUFFER_SIZE, "You joined room %s", room_name);
+    }
+
+    pthread_rwlock_unlock(&list_lock);
+
+    udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
+}
+
+//leave current room and join general
+void handle_leave (struct request_ctx_t *ctx){
+    handle_join("General", ctx);
+}
+
 // helper functions for the monitor thread
 void monitor_send_ping(int sd, struct sockaddr_in addr)
 {
@@ -580,6 +682,22 @@ void *worker_thread(void *arg)
     else if (strcmp(ctx->request, "rename") == 0)
     {
         handle_rename(content, ctx);
+    }
+    else if (strcmp(ctx->request, "create") == 0)
+    {
+        handle_create(content, ctx);
+    }
+    else if (strcmp(ctx->request, "room") == 0)
+    {
+        handle_room(ctx);
+    }
+    else if (strcmp(ctx->request, "leave") == 0)
+    {
+        handle_leave(ctx);
+    }
+    else if (strcmp(ctx->request, "join") == 0)
+    {
+        handle_join(content, ctx);
     }
     
     heap_update(ctx->client_addr);

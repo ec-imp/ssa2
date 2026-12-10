@@ -41,7 +41,7 @@ struct heap_entry
 struct history_entry
 {
     char sender[MAX_NAME_LEN];    // who said it
-    char text[BUFFER_SIZE];       // the formatted message, as now
+    char text[BUFFER_SIZE];       // formatted message, e.g. "Bob: hello"
 };
 
 enum monitor_action { ACTION_NONE, ACTION_PING, ACTION_REMOVE };    // states for the activity monitor
@@ -49,7 +49,7 @@ enum monitor_action { ACTION_NONE, ACTION_PING, ACTION_REMOVE };    // states fo
 struct client_node *client_list = NULL;
 pthread_rwlock_t list_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-char history[HISTORY_SIZE][BUFFER_SIZE];
+struct history_entry history[HISTORY_SIZE];
 int history_count = 0;
 int history_head = 0;
 pthread_rwlock_t history_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -116,9 +116,10 @@ int is_muted(struct client_node *receiver, struct sockaddr_in sender_addr)
 }
 
 // helper functions to manage the history buffer
-void add_to_history(char sent_message[BUFFER_SIZE]) // call within the history wrlock
+void add_to_history(const char *sender, const char *sent_message) // call within the history wrlock
 {
-    snprintf(history[history_head], BUFFER_SIZE, "%s", sent_message);
+    snprintf(history[history_head].sender, MAX_NAME_LEN, "%s", sender);
+    snprintf(history[history_head].text, BUFFER_SIZE, "%s", sent_message);
     history_head = (history_head + 1) % HISTORY_SIZE;
     if (history_count < HISTORY_SIZE) history_count++;
 }
@@ -129,7 +130,7 @@ void send_history(struct request_ctx_t *ctx)    // call within history rdlock
     for (int i = 0; i < history_count; i++)
     {
         int idx = (start + i) % HISTORY_SIZE;
-        udp_socket_write(ctx->sd, &ctx->client_addr, history[idx], strlen(history[idx]) + 1);
+        udp_socket_write(ctx->sd, &ctx->client_addr, history[idx].text, strlen(history[idx].text) + 1);
     }
 }
 
@@ -342,6 +343,9 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
     char sent_message[BUFFER_SIZE];
     snprintf(sent_message, BUFFER_SIZE, "%s: %s", sender->name, msg);
 
+    char sender_name[MAX_NAME_LEN];
+    snprintf(sender_name, sizeof(sender_name), "%s", sender->name);
+
     // send to everyone on the client list who is not muted
     struct client_node *target = client_list;
     while (target != NULL)
@@ -355,7 +359,7 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
     pthread_rwlock_unlock(&list_lock);
 
     pthread_rwlock_wrlock(&history_lock);
-    add_to_history(sent_message);
+    add_to_history(sender_name, sent_message);
     pthread_rwlock_unlock(&history_lock);
 }
 

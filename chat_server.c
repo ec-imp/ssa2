@@ -27,12 +27,6 @@ struct client_node
     struct client_node *next;
 };
 
-struct chat_room { char name[MAX_ROOM_NAME_CHAR]; };
-
-struct chat_room rooms[MAX_ROOMS] = { {"General"}};
-
-int room_count = 1;
-
 struct request_ctx_t 
 {
     int sd;
@@ -58,10 +52,20 @@ enum monitor_action { ACTION_NONE, ACTION_PING, ACTION_REMOVE };    // states fo
 struct client_node *client_list = NULL;
 pthread_rwlock_t list_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-struct history_entry history[HISTORY_SIZE];
-int history_count = 0;
-int history_head = 0;
 pthread_rwlock_t history_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+struct chat_room 
+{
+    char name[MAX_ROOM_NAME_CHAR];
+    struct history_entry history[HISTORY_SIZE];
+    int history_count;
+    int history_head;
+    
+};
+
+struct chat_room rooms[MAX_ROOMS] = { {"General"}};
+
+int room_count = 1;
 
 struct heap_entry *activity_heap = NULL;
 int heap_size = 0;
@@ -135,21 +139,29 @@ int is_muted(struct client_node *receiver, struct sockaddr_in sender_addr)
 }
 
 // helper functions to manage the history buffer
-void add_to_history(const char *sender, const char *sent_message) // call within the history wrlock
+void add_to_history(int room_id, const char *sender, const char *sent_message) // call within the history wrlock
 {
-    snprintf(history[history_head].sender, MAX_NAME_LEN, "%s", sender);
-    snprintf(history[history_head].text, BUFFER_SIZE, "%s", sent_message);
-    history_head = (history_head + 1) % HISTORY_SIZE;
-    if (history_count < HISTORY_SIZE) history_count++;
+    struct chat_room *room = &rooms[room_id];
+    snprintf(room->history[room->history_head].sender, MAX_NAME_LEN, "%s", sender);
+    snprintf(room->history[room->history_head].text, BUFFER_SIZE, "%s", sent_message);
+    room->history_head = (room->history_head + 1) % HISTORY_SIZE;
+    if (room->history_count < HISTORY_SIZE) room->history_count++;
 }
 
-void send_history(struct request_ctx_t *ctx)    // call within history rdlock
+void send_history(struct request_ctx_t *ctx, int room_id)
 {
-    int start = (history_count < HISTORY_SIZE) ? 0 : history_head;  // points to the oldest message in the buffer
-    for (int i = 0; i < history_count; i++)
+    struct chat_room *room = &rooms[room_id];
+
+    int start = (room->history_count < HISTORY_SIZE) ?
+                0 : room->history_head;
+
+    for (int i = 0; i < room->history_count; i++)
     {
         int idx = (start + i) % HISTORY_SIZE;
-        udp_socket_write(ctx->sd, &ctx->client_addr, history[idx].text, strlen(history[idx].text) + 1);
+
+        udp_socket_write(ctx->sd, &ctx->client_addr,
+                         room->history[idx].text,
+                         strlen(room->history[idx].text) + 1);
     }
 }
 
@@ -335,7 +347,6 @@ void handle_conn(char username[50], void *arg)
     }
     node->next = client_list;
     client_list = node;
-    pthread_rwlock_unlock(&list_lock);
 
     heap_insert(ctx->client_addr);  // add to the heap
 
@@ -345,8 +356,9 @@ void handle_conn(char username[50], void *arg)
     printf("%s connected to the chat\n", username);
 
     pthread_rwlock_rdlock(&history_lock);
-    send_history(ctx);
+    send_history(ctx, 0);
     pthread_rwlock_unlock(&history_lock);
+    pthread_rwlock_unlock(&list_lock);
 }
 
 void handle_say(const char *msg, struct request_ctx_t *ctx)
@@ -366,6 +378,10 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
     char sender_name[MAX_NAME_LEN];
     snprintf(sender_name, sizeof(sender_name), "%s", sender->name);
 
+    int room_id = sender->room_id;
+
+    pthread_rwlock_wrlock(&history_lock);
+
     // send to everyone on the client list who is not muted
     struct client_node *target = client_list;
     while (target != NULL)
@@ -376,13 +392,12 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
         }
         target = target->next;
     }
-    pthread_rwlock_unlock(&list_lock);
-
-    pthread_rwlock_wrlock(&history_lock);
-    add_to_history(sender_name, sent_message);
+    add_to_history(room_id, sender_name, sent_message);
     pthread_rwlock_unlock(&history_lock);
+    pthread_rwlock_unlock(&list_lock);
 }
 
+//work like a dm, ignore the chat rooms
 void handle_sayto(char *content, struct request_ctx_t *ctx)
 {
     // split the content to separate the recipient from the message
@@ -411,7 +426,7 @@ void handle_sayto(char *content, struct request_ctx_t *ctx)
     // format the message
     char sent_message[BUFFER_SIZE];
     snprintf(sent_message, BUFFER_SIZE, "%s: %s", sender->name, message);
-    if (sender->room_id == target->room_id && !is_muted(target, sender->addr))
+    if (!is_muted(target, sender->addr))
     {
         udp_socket_write(ctx->sd, &target->addr, sent_message, strlen(sent_message) + 1);
     }
@@ -608,9 +623,14 @@ void handle_join(const char *room_name, struct request_ctx_t *ctx)
         snprintf(reply, BUFFER_SIZE, "You joined room %s", room_name);
     }
 
-    pthread_rwlock_unlock(&list_lock);
-
     udp_socket_write(ctx->sd, &ctx->client_addr, reply, strlen(reply) + 1);
+
+    if (room_id != -1){
+        pthread_rwlock_rdlock(&history_lock);
+        send_history(ctx, room_id);
+        pthread_rwlock_unlock(&history_lock);
+    }
+    pthread_rwlock_unlock(&list_lock);
 }
 
 //leave current room and join general

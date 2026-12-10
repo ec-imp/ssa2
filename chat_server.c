@@ -616,6 +616,9 @@ void *monitor_thread(void *arg)
 
 int main(int argc, char *argv[])
 {
+    (void)argc;
+    (void)argv;
+    
     int sd = udp_socket_open(SERVER_PORT);
     assert(sd > -1);
     printf("Server is listening on port %d\n", SERVER_PORT);

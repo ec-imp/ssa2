@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <string.h>
 #include "udp.h"
 
@@ -12,6 +13,7 @@ struct client_ctx_t
     int sd;
     struct sockaddr_in server_addr;
     struct sockaddr_in responder_addr;
+    char chat_file[64];
 };
 
 int is_finished(char server_response[BUFFER_SIZE])
@@ -26,7 +28,7 @@ void *sender_thread(void *arg)
 
     while(1)
     {
-        printf("Enter message: ");
+        printf("> ");
         fflush(stdout);
         if (fgets(client_request, BUFFER_SIZE, stdin) == NULL) 
         {
@@ -45,6 +47,12 @@ void *listener_thread(void *arg)
 {
     struct client_ctx_t *ctx = (struct client_ctx_t *)arg;
     char server_response[BUFFER_SIZE];
+    FILE *fp = fopen(ctx->chat_file, "a");
+    if (fp == NULL)
+    {
+        perror(ctx->chat_file);
+        return NULL;
+    }
 
     while (1)
     {
@@ -59,10 +67,17 @@ void *listener_thread(void *arg)
             continue;
         }
         
-        printf("\n%s\n", server_response);
-        if (is_finished(server_response)) break;
+        if (is_finished(server_response)) 
+        {
+            printf("\n%s\n", server_response);
+            break;
+        }
+
+        fprintf(fp, "%s\n", server_response);
+        fflush(fp);
     }
 
+    fclose(fp);
     return NULL;
 }
 
@@ -78,6 +93,8 @@ int main(int argc, char *argv[])
     struct client_ctx_t ctx;
     ctx.sd = sd;
     ctx.server_addr = server_addr;
+    snprintf(ctx.chat_file, sizeof(ctx.chat_file), "iChat_%d.txt", (int)getpid());
+    printf("Chat log: run 'tail -f %s' in a separate terminal\n", ctx.chat_file);
 
     pthread_t sender_tid, listener_tid;
 

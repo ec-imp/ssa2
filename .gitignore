@@ -25,3 +25,6 @@ build/
 *.out
 *.app
 a.out
+
+# Generated files
+iChat*.txt

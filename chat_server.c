@@ -44,6 +44,15 @@ struct history_entry
     char text[BUFFER_SIZE];       // formatted message, e.g. "Bob: hello"
 };
 
+struct saved_state
+{
+    char name[MAX_NAME_LEN];
+    struct sockaddr_in old_addr;
+    char muted_names[MAX_MUTED][MAX_NAME_LEN];
+    int muted_count;
+    struct saved_state *next;
+};
+
 enum monitor_action { ACTION_NONE, ACTION_PING, ACTION_REMOVE };    // states for the activity monitor
 
 struct client_node *client_list = NULL;
@@ -58,6 +67,8 @@ struct heap_entry *activity_heap = NULL;
 int heap_size = 0;
 int heap_capacity = 0;
 pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct saved_state *saved_list = NULL;   // protected by list_lock
 
 int same_client(struct sockaddr_in a, struct sockaddr_in b) // compares the IP and ports of each
 {
@@ -84,6 +95,107 @@ struct client_node *find_by_name(const char *name)  // call within the rwlock
     return sender;
 }
 
+// helper functions for state preservation
+void saved_unlink(struct saved_state *target)   // call with list wrlock held
+{
+    struct saved_state *curr = saved_list, *prev = NULL;
+    while (curr != NULL && curr != target)
+    {
+        prev = curr;
+        curr = curr->next;
+    }
+    if (curr == NULL) return;            // not in the list (shouldn't happen)
+
+    if (prev == NULL) saved_list = curr->next;
+    else prev->next = curr->next;
+    free(curr);
+}
+
+struct saved_state *find_saved_by_addr(struct sockaddr_in addr)  // called with list wrlock held
+{
+    struct saved_state *user = saved_list; 
+    while (user != NULL && !same_client(user->old_addr, addr))
+    {
+        user = user->next;
+    }
+    return user;
+}
+
+struct saved_state *find_saved_by_name(const char *name)  // called with list wrlock held
+{
+    struct saved_state *user = saved_list; 
+    while (user != NULL && strcmp(user->name, name) != 0)
+    {
+        user = user->next;
+    }
+    return user;
+}
+
+void save_client_state(struct client_node *node)   // call with list wrlock held
+{
+    struct saved_state *s = find_saved_by_name(node->name);
+
+    if (s == NULL)  // new entry in saved list
+    {
+        s = malloc(sizeof(*s));
+        if (s == NULL) return;        // couldn't save: user just won't get state back
+        snprintf(s->name, MAX_NAME_LEN, "%s", node->name);
+        s->next = saved_list;
+        saved_list = s;
+    }
+
+    s->old_addr = node->addr;
+    s->muted_count = 0;
+
+    for (int i = 0; i < node->muted_count; i++) 
+    {
+        const char *muted_name = NULL;
+        struct client_node *m = find_by_addr(node->muted[i]);
+
+        if (m != NULL) muted_name = m->name;      // muted person is online
+        else                                      // offline, but we saved them
+        {
+            struct saved_state *ms = find_saved_by_addr(node->muted[i]);
+            if (ms != NULL) muted_name = ms->name;
+        }
+
+        if (muted_name == NULL) continue;       // unknown, drop this mute
+        snprintf(s->muted_names[s->muted_count], MAX_NAME_LEN, "%s", muted_name);
+        s->muted_count++;
+    }
+}
+
+void restore_client_state(struct client_node *node) // call with list wrlock held
+{
+    struct saved_state *s = find_saved_by_name(node->name);
+    if (s == NULL) return;
+
+    // add all the old muted addresses for this user back into the node
+    for (int i = 0; i < s->muted_count; i++)
+    {
+        struct client_node *muted_user = find_by_name(s->muted_names[i]);
+        if (muted_user != NULL && node->muted_count < MAX_MUTED)
+        {
+            node->muted[node->muted_count] = muted_user->addr;
+            node->muted_count++;
+        }
+    }
+
+    // If this user was muted by others this loop puts their address back into their muted array
+    for (struct client_node *c = client_list; c != NULL; c = c->next)
+    {
+        for (int i = 0; i < c->muted_count; i++)
+        {
+            if (same_client(c->muted[i], s->old_addr)) 
+            {
+                c->muted[i] = node->addr;
+            }
+        }
+    }
+
+    saved_unlink(s);
+}
+
 int list_remove_by_addr(struct sockaddr_in addr, char name_out[MAX_NAME_LEN]) // call with list wrlock held; returns 1 if removed
 {
     struct client_node *curr = client_list, *prev = NULL;
@@ -95,6 +207,8 @@ int list_remove_by_addr(struct sockaddr_in addr, char name_out[MAX_NAME_LEN]) //
     if (curr == NULL) {return 0;}
 
     snprintf(name_out, MAX_NAME_LEN, "%s", curr->name);
+    save_client_state(curr);
+    
     if (prev == NULL) client_list = curr->next;
     else prev->next = curr->next;
     free(curr);
@@ -315,6 +429,7 @@ void handle_conn(char username[50], void *arg)
     }
     node->next = client_list;
     client_list = node;
+    restore_client_state(node);
     pthread_rwlock_unlock(&list_lock);
 
     heap_insert(ctx->client_addr);  // add to the heap
@@ -496,6 +611,7 @@ void handle_kick(const char *target_name, struct request_ctx_t *ctx)
     udp_socket_write(ctx->sd, &curr->addr, kickmsg, strlen(kickmsg) + 1);
 
     kicked_addr = curr->addr;
+    save_client_state(curr);
     if (prev == NULL) client_list = curr->next;
     else prev->next = curr->next;
     free(curr);

@@ -7,7 +7,6 @@
 #include <arpa/inet.h>  // inet_pton(), inet_ntop()
 #include <unistd.h>     // close()
 #include <string.h>     // memset(), memcpy()
-#include <assert.h>
 
 #define BUFFER_SIZE 1024
 #define SERVER_PORT 12000

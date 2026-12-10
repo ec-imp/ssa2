@@ -38,6 +38,12 @@ struct heap_entry
     int ping_sent;
 };
 
+struct history_entry
+{
+    char sender[MAX_NAME_LEN];    // who said it
+    char text[BUFFER_SIZE];       // the formatted message, as now
+};
+
 enum monitor_action { ACTION_NONE, ACTION_PING, ACTION_REMOVE };    // states for the activity monitor
 
 struct client_node *client_list = NULL;

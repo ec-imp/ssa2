@@ -243,7 +243,7 @@ void restore_client_state(struct client_node *node) // call with list wrlock hel
     struct saved_state *s = find_saved_by_name(node->name);
     if (s == NULL) return;
 
-    // add all the old muted addresses for this user back into the node
+    // turn saved mute names into the current addresses of online users
     for (int i = 0; i < s->muted_count; i++)
     {
         struct client_node *muted_user = find_by_name(s->muted_names[i]);
@@ -254,7 +254,7 @@ void restore_client_state(struct client_node *node) // call with list wrlock hel
         }
     }
 
-    // If this user was muted by others this loop puts their address back into their muted array
+    // anyone who muted this user's old address now mutes the new one
     for (struct client_node *c = client_list; c != NULL; c = c->next)
     {
         for (int i = 0; i < c->muted_count; i++)
@@ -557,7 +557,7 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
 
     pthread_rwlock_wrlock(&history_lock);
 
-    // send to everyone on the client list who is not muted
+    // send to everyone in the sender's room who hasn't muted them
     struct client_node *target = client_list;
     while (target != NULL)
     {
@@ -572,7 +572,7 @@ void handle_say(const char *msg, struct request_ctx_t *ctx)
     pthread_rwlock_unlock(&list_lock);
 }
 
-//work like a dm, ignore the chat rooms
+//works like a dm, ignores the chat rooms
 void handle_sayto(char *content, struct request_ctx_t *ctx)
 {
     // split the content to separate the recipient from the message
@@ -967,7 +967,7 @@ int main(int argc, char *argv[])
         // Successfully received an incoming request
         if (rc > 0)
         {
-            struct request_ctx_t *ctx = malloc(sizeof(struct request_ctx_t));   // allocate a 
+            struct request_ctx_t *ctx = malloc(sizeof(struct request_ctx_t));
             if (ctx != NULL) 
             {
                 ctx->sd = sd;

@@ -1,4 +1,4 @@
-USER bob
+USER Eve
 END
-USER Bob
+USER bob
 END

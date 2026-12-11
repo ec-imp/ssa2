@@ -75,7 +75,7 @@ struct chat_room
     
 };
 
-struct chat_room rooms[MAX_ROOMS] = { {"General"}};
+struct chat_room rooms[MAX_ROOMS] = { { .name = "General" } };
 
 int room_count = 1;
 

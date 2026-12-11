@@ -1,4 +1,0 @@
-USER Eve
-END
-USER bob
-END

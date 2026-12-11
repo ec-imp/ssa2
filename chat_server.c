@@ -322,7 +322,7 @@ void add_to_history(int room_id, const char *sender, const char *sent_message) /
     if (room->history_count < HISTORY_SIZE) room->history_count++;
 }
 
-void send_history(struct request_ctx_t *ctx, int room_id)
+void send_history(struct request_ctx_t *ctx, int room_id)   // call within the history rdlock
 {
     struct chat_room *room = &rooms[room_id];
 
